@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta
 
 from app.api.routes import engine
+from app.core.errors import AdapterUnavailableError
 from app.core.time import utc_now
+from app.models.catalyst import CatalystEvent, CatalystImpact, CatalystImpactDirection, CatalystTheme
 
 
 def test_dashboard_page_loads(client) -> None:
@@ -50,6 +52,11 @@ def test_dashboard_page_loads(client) -> None:
     assert "chat-hide" in res.text
     assert "Performance Tracker" in res.text
     assert "Caps total capital the risk engine can allocate during this session." in res.text
+    assert "watchlist-form" in res.text
+    assert "watchlist-symbol" in res.text
+    assert "controls-edit" in res.text
+    assert "controls-save" in res.text
+    assert "Controls are locked until you enter edit mode." in res.text
 
 
 def test_root_redirects_to_dashboard(client) -> None:
@@ -63,8 +70,11 @@ def test_state_payload_shape(client) -> None:
     assert res.status_code == 200
     body = res.json()
     assert "mode" in body
+    assert "adapters" in body
+    assert "adapter_status" in body
     assert "metrics" in body
     assert "controls" in body
+    assert "watchlist" in body
     assert "positions" in body
     assert "recent_decisions" in body
     assert "research_targets" in body
@@ -72,6 +82,25 @@ def test_state_payload_shape(client) -> None:
     assert "catalyst_impacts" in body
     assert "strategy_registry" in body
     assert "strategy_attribution" in body
+    assert "catalyst" in body["adapters"]
+
+
+def test_fail_closed_market_unavailable_marks_adapter_status_and_blocks_run(client, monkeypatch) -> None:
+    def broken_latest(symbol: str):
+        raise AdapterUnavailableError("market_data", "request_failed")
+
+    monkeypatch.setattr(engine.market, "latest", broken_latest)
+    monkeypatch.setattr(engine.market, "snapshot", lambda symbols: (_ for _ in ()).throw(AdapterUnavailableError("market_data", "request_failed")))
+
+    res = client.post("/api/run/AAPL")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "blocked"
+    assert body["risk_reason"] == "market_data_request_failed"
+
+    state = client.get("/api/state").json()
+    assert state["adapter_status"]["market_data"]["available"] is False
+    assert state["adapter_status"]["market_data"]["reason"] == "request_failed"
 
 
 def test_stream_endpoint_validates_interval(client) -> None:
@@ -291,6 +320,30 @@ def test_controls_update_roundtrip(client) -> None:
     assert controls.json() == payload
 
 
+def test_watchlist_roundtrip_and_persistence(client) -> None:
+    listed = client.get("/api/watchlist")
+    assert listed.status_code == 200
+    initial_symbols = [item["symbol"] for item in listed.json()["items"]]
+    assert initial_symbols == ["AAPL", "MSFT", "SPY"]
+
+    created = client.post("/api/watchlist", json={"symbol": "NVDA"})
+    assert created.status_code == 200
+    assert any(item["symbol"] == "NVDA" for item in created.json()["items"])
+
+    state = client.get("/api/state").json()
+    assert any(item["symbol"] == "NVDA" for item in state["watchlist"])
+
+    engine.reset(runtime_dir=engine.runtime_dir)
+    persisted = client.get("/api/watchlist")
+    assert persisted.status_code == 200
+    assert any(item["symbol"] == "NVDA" for item in persisted.json()["items"])
+
+    removed = client.delete("/api/watchlist/NVDA")
+    assert removed.status_code == 200
+    assert removed.json()["removed"] is True
+    assert all(item["symbol"] != "NVDA" for item in removed.json()["items"])
+
+
 def test_performance_endpoint(client) -> None:
     res = client.get("/api/performance?range_key=this_month")
     assert res.status_code == 200
@@ -313,6 +366,44 @@ def test_chat_add_target_flow(client) -> None:
     state = body["state"]
     assert "manual_research_targets" in state
     assert "NVDA" in state["manual_research_targets"]
+    assert any(item["symbol"] == "NVDA" for item in state["watchlist"])
+
+
+def test_auto_catalyst_adds_watchlist_symbol_and_enters_active_cycle(client, monkeypatch) -> None:
+    monkeypatch.setattr(
+        engine.catalysts,
+        "latest_events",
+        lambda: [
+            CatalystEvent(
+                event_id="evt-auto-watchlist",
+                ts=utc_now(),
+                source="TestFeed",
+                headline="Semiconductor demand surprise lifts attention on NVDA",
+                summary="Synthetic catalyst for watchlist auto-add test.",
+                theme=CatalystTheme.OTHER,
+                urgency=4,
+                confidence=0.8,
+                impacts=[
+                    CatalystImpact(
+                        symbol="NVDA",
+                        direction=CatalystImpactDirection.BULLISH,
+                        opportunity_score=0.88,
+                        rationale="Large-cap beneficiary of theme acceleration.",
+                        setup_hint="Monitor for trend continuation.",
+                    )
+                ],
+            )
+        ],
+    )
+
+    engine.generate_live_events()
+    watchlist = client.get("/api/watchlist").json()["items"]
+    assert any(item["symbol"] == "NVDA" and item["source"] == "auto_catalyst" for item in watchlist)
+
+    engine._stream_symbol_idx = len(watchlist) - 1
+    result = client.post("/api/run/NVDA")
+    assert result.status_code == 200
+    assert result.json()["symbol"] == "NVDA"
 
 
 def test_chat_summary_flow(client) -> None:

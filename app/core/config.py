@@ -19,6 +19,7 @@ class Settings(BaseSettings):
 
     faye_market_data_adapter: str = Field(default="mock", pattern="^(mock|alpaca)$", alias="FAYE_MARKET_DATA_ADAPTER")
     faye_broker_adapter: str = Field(default="paper", pattern="^(paper|alpaca_paper)$", alias="FAYE_BROKER_ADAPTER")
+    faye_catalyst_adapter: str = Field(default="alpaca_news", pattern="^(mock|alpaca_news)$", alias="FAYE_CATALYST_ADAPTER")
 
     alpaca_api_key_id: str = Field(default="", alias="ALPACA_API_KEY_ID")
     alpaca_api_secret: str = Field(default="", alias="ALPACA_API_SECRET")
@@ -38,6 +39,10 @@ class Settings(BaseSettings):
     @property
     def broker_adapter(self) -> str:
         return self.faye_broker_adapter
+
+    @property
+    def catalyst_adapter(self) -> str:
+        return self.faye_catalyst_adapter
 
 
 settings = Settings()

@@ -121,6 +121,20 @@ Acceptance criteria:
 - Stable paper sessions complete without critical failures.
 - Launch checklist passes in a dry run.
 
+### M8: Live Dashboard Data Cutover (Week of 2026-04-27)
+Status: `done`
+Owner: `unassigned`
+
+Deliverables:
+- Replace mock catalyst/news backend data with a real provider-backed adapter in practice mode.
+- Expose adapter provenance clearly in health/state so the UI can distinguish real vs fallback sources.
+- Remove remaining mock-only dashboard backend surfaces or gate them behind explicit fallback labeling.
+
+Acceptance criteria:
+- Dashboard catalyst feed can run against a real upstream data source in practice mode.
+- Health/state payloads identify all active data adapters, including catalyst/news.
+- Mock backend data is no longer the default source for production-style dashboard sessions.
+
 ## 3) Cross-Cutting Workstreams
 
 ### Risk and Safety
@@ -168,6 +182,8 @@ Acceptance criteria:
 ## 6) Change Log
 - 2026-03-07: Initial living plan created with UX-first sequencing and strategy lab scope.
 - 2026-03-07: Added explicit per-trade learning feedback loop milestone and requirements.
+- 2026-03-11: Added M8 for live dashboard data cutover and started real catalyst/news adapter work.
+- 2026-03-11: Completed M8 by making real catalyst/news the default dashboard path and exposing adapter provenance in API state/health.
 - 2026-03-10: Started M7 hardening work with adapter retry coverage, repo-root test harness, and operations runbook.
 - 2026-03-10: Added M7 soak-session coverage and documented performance/deprecation follow-ups for post-hardening cleanup.
 - 2026-03-10: Closed M7 with launch-readiness dry-run evidence, scope-freeze documentation, and test-client cleanup to prevent descriptor leaks during validation.

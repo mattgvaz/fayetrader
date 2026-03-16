@@ -4,8 +4,8 @@ Practice-mode-first proof of concept for a personal AI day-trading app.
 
 ## Scope (POC)
 - FastAPI backend
-- Mock market adapter (replace with Alpaca stream next)
-- Paper broker simulation
+- Alpaca-backed practice-mode market data and paper execution adapters
+- Real catalyst/news adapter path with explicit mock fallback option
 - Risk gates (position sizing, daily loss limit, rate limit)
 - Agent decision loop with rationale logging
 - Basic metrics and decision endpoints
@@ -34,11 +34,12 @@ pip install -e .
 uvicorn app.main:app --host 127.0.0.1 --port 8082 --reload
 ```
 
-## Adapter config (M6)
-Runtime adapter selection is environment-driven with safe defaults:
+## Adapter config
+Runtime adapter selection is environment-driven:
 
 - `FAYE_MARKET_DATA_ADAPTER=mock|alpaca` (default: `mock`)
 - `FAYE_BROKER_ADAPTER=paper|alpaca_paper` (default: `paper`)
+- `FAYE_CATALYST_ADAPTER=mock|alpaca_news` (default: `alpaca_news`)
 - `ALPACA_API_KEY_ID=...`
 - `ALPACA_API_SECRET=...`
 - `ALPACA_DATA_BASE_URL=https://data.alpaca.markets`
@@ -48,6 +49,7 @@ Runtime adapter selection is environment-driven with safe defaults:
 Inspect active routing at:
 - `GET /api/health`
 - `GET /api/adapters`
+- `GET /api/state`
 
 Canonical local URL for this project:
 - `http://localhost:8082/` (redirects to dashboard)

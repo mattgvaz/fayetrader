@@ -5,6 +5,7 @@ import time
 import urllib.request
 from datetime import datetime
 
+from app.core.errors import AdapterUnavailableError
 from app.models.types import Fill, Order
 
 
@@ -28,7 +29,7 @@ class AlpacaPaperBroker:
 
     def submit_order(self, order: Order, mark_price: float, now: datetime) -> Fill:
         if not self._has_credentials():
-            return self._fallback_fill(order=order, mark_price=mark_price, now=now)
+            raise AdapterUnavailableError("broker", "credentials_missing")
         request_payload = {
             "symbol": order.symbol,
             "qty": str(order.qty),
@@ -50,7 +51,7 @@ class AlpacaPaperBroker:
         )
         payload = self._request_json_with_retries(request)
         if payload is None:
-            return self._fallback_fill(order=order, mark_price=mark_price, now=now)
+            raise AdapterUnavailableError("broker", "request_failed")
         fill_price = self._extract_fill_price(payload, fallback=mark_price, side=order.side.value)
         return Fill(
             symbol=order.symbol,
@@ -63,21 +64,9 @@ class AlpacaPaperBroker:
     def _has_credentials(self) -> bool:
         return bool(self.api_key_id and self.api_secret)
 
-    def _fallback_fill(self, *, order: Order, mark_price: float, now: datetime) -> Fill:
-        slippage_bps = 1
-        slip = mark_price * (slippage_bps / 10_000)
-        fill_price = mark_price + slip if order.side.value == "buy" else mark_price - slip
-        return Fill(
-            symbol=order.symbol,
-            side=order.side,
-            qty=order.qty,
-            price=fill_price,
-            ts=now,
-        )
-
     def _extract_fill_price(self, payload: object, *, fallback: float, side: str) -> float:
         if not isinstance(payload, dict):
-            return fallback
+            raise AdapterUnavailableError("broker", "invalid_payload")
         try:
             avg = payload.get("filled_avg_price")
             if avg is not None:
@@ -85,14 +74,9 @@ class AlpacaPaperBroker:
             limit = payload.get("limit_price")
             if limit is not None:
                 return float(limit)
-            submitted = payload.get("submitted_at")
-            if submitted:
-                return fallback
         except Exception:  # noqa: BLE001
-            return fallback
-        slippage_bps = 1
-        slip = fallback * (slippage_bps / 10_000)
-        return fallback + slip if side == "buy" else fallback - slip
+            raise AdapterUnavailableError("broker", "invalid_payload") from None
+        raise AdapterUnavailableError("broker", "fill_price_unavailable")
 
     def _request_json_with_retries(self, request: urllib.request.Request) -> object | None:
         for attempt in range(self.max_retries + 1):

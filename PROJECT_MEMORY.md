@@ -74,3 +74,4 @@ Build an app where the user supervises an AI day-trading agent that researches o
 ## Current Program State
 - M7 hardening and launch-readiness work is complete for practice/paper mode.
 - Timestamp handling is timezone-aware in the current codebase, and the test harness now isolates runtime state with clean resource shutdown.
+- M8 live dashboard data cutover is complete for catalyst/news provenance and runtime adapter visibility.

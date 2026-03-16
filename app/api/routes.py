@@ -36,6 +36,10 @@ class OpportunityPayload(BaseModel):
     threshold: float = Field(ge=0.1, le=10.0)
 
 
+class WatchlistPayload(BaseModel):
+    symbol: str = Field(min_length=1, max_length=10)
+
+
 class NotificationChannelsPayload(BaseModel):
     in_app_enabled: bool = True
     webhook_enabled: bool = False
@@ -97,6 +101,10 @@ def health() -> dict[str, str]:
         "mode": settings.mode,
         "market_data_adapter": engine.market_adapter_label,
         "broker_adapter": engine.broker_adapter_label,
+        "catalyst_adapter": engine.catalyst_adapter_label,
+        "market_data_status": "ok" if bool(engine.adapter_status["market_data"]["available"]) else "unavailable",
+        "broker_status": "ok" if bool(engine.adapter_status["broker"]["available"]) else "unavailable",
+        "catalyst_status": "ok" if bool(engine.adapter_status["catalyst"]["available"]) else "unavailable",
     }
 
 
@@ -105,6 +113,7 @@ def adapters() -> dict[str, str]:
     return {
         "market_data_adapter": engine.market_adapter_label,
         "broker_adapter": engine.broker_adapter_label,
+        "catalyst_adapter": engine.catalyst_adapter_label,
     }
 
 
@@ -115,8 +124,8 @@ def metrics() -> dict[str, float | int]:
 
 @router.post("/run/{symbol}")
 def run(symbol: str) -> dict[str, str | float | int]:
-    if symbol not in settings.symbol_universe:
-        raise HTTPException(status_code=400, detail=f"Symbol not in universe: {symbol}")
+    if not engine.has_active_symbol(symbol):
+        raise HTTPException(status_code=400, detail=f"Symbol not in active watchlist: {symbol}")
     return engine.run_once(symbol)
 
 
@@ -137,6 +146,25 @@ def state(limit: int = 25) -> dict[str, object]:
 @router.get("/controls")
 def controls() -> dict[str, float | int]:
     return engine.controls()
+
+
+@router.get("/watchlist")
+def watchlist() -> dict[str, object]:
+    return {"items": engine.watchlist()}
+
+
+@router.post("/watchlist")
+def add_watchlist(payload: WatchlistPayload) -> dict[str, object]:
+    item = engine.add_watchlist_symbol(payload.symbol, source="manual", note="User-added watchlist symbol.")
+    if not item:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    return {"item": item, "items": engine.watchlist()}
+
+
+@router.delete("/watchlist/{symbol}")
+def remove_watchlist(symbol: str) -> dict[str, object]:
+    removed = engine.remove_watchlist_symbol(symbol)
+    return {"removed": removed, "items": engine.watchlist()}
 
 
 @router.put("/controls")
@@ -395,7 +423,7 @@ def dashboard() -> str:
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>FayeTrader Dashboard</title>
-    <link rel="stylesheet" href="/static/dashboard.css?v=20260310">
+    <link rel="stylesheet" href="/static/dashboard.css?v=20260311">
   </head>
   <body>
     <main class="layout">
@@ -420,8 +448,15 @@ def dashboard() -> str:
             <div class="grid">
               <article class="card">
                 <h2>Watchlist and Setup Context</h2>
+                <form id="watchlist-form" class="watchlist-form">
+                  <label>Add Symbol
+                    <input id="watchlist-symbol" type="text" maxlength="10" placeholder="NVDA">
+                  </label>
+                  <button type="submit">Add</button>
+                </form>
+                <p id="watchlist-status" class="note">Watchlist is persisted server-side and drives active intraday monitoring.</p>
                 <table id="watchlist">
-                  <thead><tr><th>Symbol</th><th>Premkt Gap</th><th>Volume</th><th>Regime</th><th>Plan</th></tr></thead>
+                  <thead><tr><th>Symbol</th><th>Source</th><th>Move</th><th>Regime</th><th>Plan</th><th>Action</th></tr></thead>
                   <tbody></tbody>
                 </table>
               </article>
@@ -437,10 +472,11 @@ def dashboard() -> str:
                   <label>Max Position % <input id="max-position-pct" type="number" min="0.1" max="100" step="0.1"><span class="field-help">Limits each new buy order notional to this percent of allowed risk capital.</span></label>
                   <label>Max Orders / Min <input id="max-orders-per-minute" type="number" min="1" max="500" step="1"><span class="field-help">Rate limit for non-hold trade attempts across all symbols each minute.</span></label>
                   <div class="controls-actions">
-                    <button type="submit">Save Controls</button>
-                    <button type="button" id="controls-reset" class="ghost">Reset</button>
+                    <button type="button" id="controls-edit">Edit Controls</button>
+                    <button type="submit" id="controls-save" class="hidden">Save Controls</button>
+                    <button type="button" id="controls-reset" class="ghost hidden">Cancel</button>
                   </div>
-                  <p id="controls-status" class="note">Controls update runtime risk gates immediately.</p>
+                  <p id="controls-status" class="note">Controls are locked until you enter edit mode.</p>
                 </form>
               </article>
               <article class="card">
@@ -714,7 +750,7 @@ def dashboard() -> str:
         </section>
       </div>
     </main>
-    <script src="/static/dashboard.js?v=20260310"></script>
+    <script src="/static/dashboard.js?v=20260311"></script>
   </body>
 </html>
 """

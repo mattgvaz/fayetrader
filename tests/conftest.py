@@ -37,11 +37,14 @@ def client() -> TestClient:
 def isolated_engine_runtime(tmp_path) -> None:
     original_market = settings.faye_market_data_adapter
     original_broker = settings.faye_broker_adapter
+    original_catalyst = settings.faye_catalyst_adapter
     try:
         settings.faye_market_data_adapter = "mock"
         settings.faye_broker_adapter = "paper"
+        settings.faye_catalyst_adapter = "mock"
         routes.engine.reset(runtime_dir=tmp_path / "runtime")
         yield
     finally:
         settings.faye_market_data_adapter = original_market
         settings.faye_broker_adapter = original_broker
+        settings.faye_catalyst_adapter = original_catalyst

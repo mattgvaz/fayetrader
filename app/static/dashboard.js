@@ -13,6 +13,7 @@ const workflowCopy = {
 const appState = {
   workflow: "pre-market",
   controlsSnapshot: null,
+  controlsEditing: false,
   equitySeries: [],
   performance: null,
   lastSnapshot: null,
@@ -48,6 +49,13 @@ const appState = {
   staleTimerId: null,
 };
 
+const CONTROL_FIELD_IDS = [
+  "daily-budget",
+  "max-daily-loss-pct",
+  "max-position-pct",
+  "max-orders-per-minute",
+];
+
 function symbolLink(symbol) {
   const ticker = String(symbol || "").toUpperCase();
   const href = `https://finance.yahoo.com/quote/${encodeURIComponent(ticker)}`;
@@ -68,6 +76,12 @@ function setControlsStatus(message, isError = false) {
 
 function setOpportunityStatus(message, isError = false) {
   const el = document.getElementById("opportunity-status");
+  el.textContent = message;
+  el.classList.toggle("error", isError);
+}
+
+function setWatchlistStatus(message, isError = false) {
+  const el = document.getElementById("watchlist-status");
   el.textContent = message;
   el.classList.toggle("error", isError);
 }
@@ -101,9 +115,22 @@ function drawLine(values, lineId, captionId, emptyMessage, width = 440, height =
   caption.textContent = `Range: ${money(min)} to ${money(max)} (${values.length} points)`;
 }
 
-function applyControls(controls) {
+function setControlsEditing(editing) {
+  appState.controlsEditing = Boolean(editing);
+  const form = document.getElementById("controls");
+  form.classList.toggle("is-locked", !appState.controlsEditing);
+  CONTROL_FIELD_IDS.forEach((id) => {
+    document.getElementById(id).disabled = !appState.controlsEditing;
+  });
+  document.getElementById("controls-edit").classList.toggle("hidden", appState.controlsEditing);
+  document.getElementById("controls-save").classList.toggle("hidden", !appState.controlsEditing);
+  document.getElementById("controls-reset").classList.toggle("hidden", !appState.controlsEditing);
+}
+
+function applyControls(controls, options = {}) {
   if (!controls) return;
   appState.controlsSnapshot = controls;
+  if (appState.controlsEditing && !options.force) return;
   document.getElementById("daily-budget").value = Number(controls.daily_budget || 0).toFixed(0);
   document.getElementById("max-daily-loss-pct").value = (Number(controls.max_daily_loss_pct || 0) * 100).toFixed(2);
   document.getElementById("max-position-pct").value = (Number(controls.max_position_pct || 0) * 100).toFixed(2);
@@ -197,6 +224,18 @@ function eventLabel(eventType) {
   return map[String(eventType || "")] || "Event";
 }
 
+function formatTapeStamp(ts) {
+  if (!ts) return "time unavailable";
+  const stamp = new Date(ts);
+  if (Number.isNaN(stamp.getTime())) return "time unavailable";
+  return stamp.toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 function researchSeverity(target) {
   const move = Math.abs(Number(target.move_pct || 0));
   const confidence = Number(target.confidence || 0);
@@ -217,34 +256,43 @@ function whyNow(target) {
 function renderWatchlist(state) {
   const rows = document.querySelector("#watchlist tbody");
   rows.innerHTML = "";
-  const symbols = new Set(FALLBACK_SYMBOLS);
-  (state.positions || []).forEach((p) => symbols.add(p.symbol));
-  (state.recent_decisions || []).slice(-6).forEach((d) => symbols.add(d.symbol));
-
-  Array.from(symbols)
-    .slice(0, 8)
-    .forEach((symbol) => {
-      const seed = symbolSeed(symbol);
-      const gap = (((seed % 13) - 6) / 10).toFixed(2);
-      const volume = `${((seed % 9) + 1) * 120}k`;
-      const regime = ["range", "trend_up", "trend_down", "volatile"][seed % 4];
-      const plan = planNarrative(regime, gap, volume);
-      const tr = document.createElement("tr");
-      tr.innerHTML = `
-        <td>${symbolLink(symbol)}</td>
-        <td>${signedPct(gap)}</td>
-        <td>${volume}</td>
-        <td>${regime}</td>
-        <td><div class="explain">${plan}</div></td>
-      `;
-      rows.appendChild(tr);
-    });
+  const watchlist = state.watchlist || [];
+  const targetsBySymbol = new Map((state.research_targets || []).map((target) => [target.symbol, target]));
+  if (!watchlist.length) {
+    const row = document.createElement("tr");
+    row.innerHTML = '<td colspan="6" class="empty-row">No watchlist symbols configured.</td>';
+    rows.appendChild(row);
+    return;
+  }
+  watchlist.slice(0, 12).forEach((item) => {
+    const symbol = String(item.symbol || "").toUpperCase();
+    const target = targetsBySymbol.get(symbol);
+    const seed = symbolSeed(symbol);
+    const syntheticGap = (((seed % 13) - 6) / 10).toFixed(2);
+    const gap = target ? Number(target.move_pct || 0).toFixed(2) : syntheticGap;
+    const regime = target ? String(target.regime_tag || "watch") : ["range", "trend_up", "trend_down", "volatile"][seed % 4];
+    const plan = target
+      ? String(target.thesis || "Active watchlist symbol.")
+      : String(item.note || planNarrative(regime, gap, `${((seed % 9) + 1) * 120}k`));
+    const source = String(item.source || "manual").replaceAll("_", " ");
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${symbolLink(symbol)}</td>
+      <td>${source}</td>
+      <td>${signedPct(gap)}</td>
+      <td>${regime}</td>
+      <td><div class="explain">${plan}</div></td>
+      <td><button type="button" class="inspect-btn watchlist-remove" data-symbol="${symbol}">Remove</button></td>
+    `;
+    rows.appendChild(tr);
+  });
 }
 
 function renderOvernightContext(state) {
   const list = document.getElementById("overnight-context");
   list.innerHTML = "";
-  const symbols = [...new Set([...(state.positions || []).map((p) => p.symbol), ...(state.recent_decisions || []).map((d) => d.symbol), ...FALLBACK_SYMBOLS])].slice(0, 2);
+  const watchlistSymbols = (state.watchlist || []).map((item) => item.symbol);
+  const symbols = [...new Set([...(state.positions || []).map((p) => p.symbol), ...(state.recent_decisions || []).map((d) => d.symbol), ...watchlistSymbols, ...FALLBACK_SYMBOLS])].slice(0, 2);
   const listItems = [
     `Market tone: futures are mixed, so the model starts with a neutral bias. This means we avoid aggressive bets before the open direction is clearer.`,
     `Volume read: ${symbolLink(symbols[0])} and ${symbolLink(symbols[1])} have elevated pre-market activity. In plain terms, they are more likely to move enough to create tradeable setups.`,
@@ -439,6 +487,9 @@ function renderSessionTape(state, decisions) {
         label: "Alert",
         detail: `${data.symbol || ""} score ${Number(data.score || 0).toFixed(2)}`,
         weight: 5,
+        source: String(data.kind || "hot_opportunity"),
+        stamp: formatTapeStamp(event.ts),
+        ts: event.ts || "",
         cls: "tape-catalyst",
       });
     }
@@ -447,6 +498,9 @@ function renderSessionTape(state, decisions) {
         label: "Fill",
         detail: `${data.symbol || ""} qty ${data.qty || ""}`,
         weight: 4,
+        source: `${String((state.adapters || {}).broker || "broker")} execution`,
+        stamp: formatTapeStamp(event.ts),
+        ts: event.ts || "",
         cls: "tape-filled",
       });
     }
@@ -455,6 +509,9 @@ function renderSessionTape(state, decisions) {
         label: "Risk",
         detail: `${data.symbol || ""} ${data.reason || "blocked"}`,
         weight: 3,
+        source: "risk engine",
+        stamp: formatTapeStamp(event.ts),
+        ts: event.ts || "",
         cls: "tape-blocked",
       });
     }
@@ -465,6 +522,9 @@ function renderSessionTape(state, decisions) {
       label: "Catalyst",
       detail: event.headline,
       weight: Number(event.urgency || 0),
+      source: String(event.source || "catalyst feed"),
+      stamp: formatTapeStamp(event.ts),
+      ts: event.ts || "",
       cls: "tape-catalyst",
     });
   });
@@ -474,6 +534,9 @@ function renderSessionTape(state, decisions) {
       label: decisionStatusText(status),
       detail: `${decision.symbol} ${decision.action}`,
       weight: status === "filled" ? 3 : status === "blocked" ? 2 : 1,
+      source: `${decision.strategy_id || "strategy"} / ${decision.strategy_variant || "default"}`,
+      stamp: formatTapeStamp(decision.ts),
+      ts: decision.ts || "",
       cls: status === "filled" ? "tape-filled" : status === "blocked" ? "tape-blocked" : "tape-skipped",
     });
   });
@@ -485,12 +548,19 @@ function renderSessionTape(state, decisions) {
     return;
   }
   events
-    .sort((a, b) => b.weight - a.weight)
+    .sort((a, b) => {
+      if (b.weight !== a.weight) return b.weight - a.weight;
+      return new Date(b.ts || 0).getTime() - new Date(a.ts || 0).getTime();
+    })
     .slice(0, 8)
     .forEach((event) => {
       const pill = document.createElement("div");
       pill.className = `tape-pill ${event.cls}`;
-      pill.innerHTML = `<span class="tape-label">${event.label}</span><span class="tape-detail">${event.detail}</span>`;
+      pill.innerHTML = `
+        <span class="tape-label">${event.label}</span>
+        <span class="tape-detail">${event.detail}</span>
+        <span class="tape-meta">${event.stamp} | ${event.source}</span>
+      `;
       tape.appendChild(pill);
     });
 }
@@ -1182,6 +1252,10 @@ async function hydrate() {
 
 async function saveControls(ev) {
   ev.preventDefault();
+  if (!appState.controlsEditing) {
+    setControlsStatus("Click Edit Controls before changing risk limits.");
+    return;
+  }
   const payload = {
     daily_budget: Number(document.getElementById("daily-budget").value),
     max_daily_loss_pct: Number(document.getElementById("max-daily-loss-pct").value) / 100,
@@ -1197,7 +1271,8 @@ async function saveControls(ev) {
     setControlsStatus("Invalid controls. Check value ranges and retry.", true);
     return;
   }
-  applyControls(await res.json());
+  applyControls(await res.json(), { force: true });
+  setControlsEditing(false);
   setControlsStatus("Controls saved and active.");
 }
 
@@ -1210,6 +1285,40 @@ async function loadOpportunityControls() {
   const body = await res.json();
   appState.hotOpportunityThreshold = Number(body.threshold || 1.25);
   document.getElementById("opportunity-threshold").value = appState.hotOpportunityThreshold.toFixed(2);
+}
+
+async function saveWatchlistSymbol(ev) {
+  ev.preventDefault();
+  const input = document.getElementById("watchlist-symbol");
+  const symbol = input.value.trim().toUpperCase();
+  if (!symbol) {
+    setWatchlistStatus("Enter a symbol to add.", true);
+    return;
+  }
+  const res = await fetch("/api/watchlist", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ symbol }),
+  });
+  if (!res.ok) {
+    setWatchlistStatus("Unable to add symbol to watchlist.", true);
+    return;
+  }
+  input.value = "";
+  await hydrate();
+  setWatchlistStatus(`${symbol} added to watchlist and active monitoring.`);
+}
+
+async function removeWatchlistSymbol(symbol) {
+  const ticker = String(symbol || "").toUpperCase();
+  if (!ticker) return;
+  const res = await fetch(`/api/watchlist/${encodeURIComponent(ticker)}`, { method: "DELETE" });
+  if (!res.ok) {
+    setWatchlistStatus(`Unable to remove ${ticker} from watchlist.`, true);
+    return;
+  }
+  await hydrate();
+  setWatchlistStatus(`${ticker} removed from watchlist.`);
 }
 
 function applyNotificationChannels(channels) {
@@ -1399,8 +1508,9 @@ function handleIncomingEvent(event) {
 
 function resetControls() {
   if (!appState.controlsSnapshot) return;
-  applyControls(appState.controlsSnapshot);
-  setControlsStatus("Controls reset to latest saved values.");
+  applyControls(appState.controlsSnapshot, { force: true });
+  setControlsEditing(false);
+  setControlsStatus("Edits discarded. Latest saved controls restored.");
 }
 
 function syncCustomRangeVisibility() {
@@ -1570,6 +1680,11 @@ bootExpandableViews();
 bootDrilldownModal();
 bootChatDrawer();
 document.getElementById("controls").addEventListener("submit", saveControls);
+document.getElementById("watchlist-form").addEventListener("submit", saveWatchlistSymbol);
+document.getElementById("controls-edit").addEventListener("click", () => {
+  setControlsEditing(true);
+  setControlsStatus("Editing risk controls. Save to apply changes.");
+});
 document.getElementById("opportunity-controls").addEventListener("submit", saveOpportunityControls);
 document.getElementById("notification-channels").addEventListener("submit", saveNotificationChannels);
 document.getElementById("controls-reset").addEventListener("click", resetControls);
@@ -1587,7 +1702,14 @@ loadOpportunityControls();
 loadNotificationChannels();
 replayRecentEvents();
 appState.staleTimerId = window.setInterval(refreshStaleStatus, 2000);
+setControlsEditing(false);
 document.getElementById("notification-send-test").addEventListener("click", sendNotificationTest);
+document.querySelector("#watchlist tbody").addEventListener("click", (ev) => {
+  const removeBtn = ev.target.closest(".watchlist-remove");
+  if (removeBtn) {
+    removeWatchlistSymbol(removeBtn.dataset.symbol || "");
+  }
+});
 document.getElementById("notification-feed").addEventListener("click", (ev) => {
   const ackBtn = ev.target.closest(".notif-ack");
   if (ackBtn) {
