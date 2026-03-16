@@ -1,4 +1,6 @@
 .DS_Store
+.env
+.env.local
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -7,3 +9,4 @@ app/data/runtime_notifications.db
 app/data/runtime_chat.db
 app/data/runtime_learning.db
 app/data/runtime_model_state.db
+app/data/runtime_watchlist.db

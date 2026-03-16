@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
-from app.core.adapters import select_broker_adapter, select_market_data_adapter
+from app.core.adapters import select_broker_adapter, select_catalyst_adapter, select_market_data_adapter
 from app.core.config import settings
+from app.core.errors import AdapterUnavailableError
+from app.core.time import utc_now
 from app.data.catalyst import CatalystFeedAdapter
 from app.models.catalyst import CatalystEvent
 from app.models.events import EngineEvent, EngineEventType
@@ -18,43 +21,86 @@ from app.services.notification_center import NotificationCenter
 from app.services.portfolio import Portfolio
 from app.services.risk import RiskEngine
 from app.services.strategy_lab import StrategyLab
+from app.services.watchlist_store import WatchlistStore
 
 
 class TradingEngine:
     def __init__(self) -> None:
+        self.runtime_dir: Path | None = None
+        self.catalysts = CatalystFeedAdapter()
+        self.risk = RiskEngine()
+        self.reset()
+
+    def reset(self, *, runtime_dir: str | Path | None = None) -> None:
+        self.runtime_dir = Path(runtime_dir) if runtime_dir else None
         market_adapter, market_label = select_market_data_adapter()
         self.market = market_adapter
         self.market_adapter_label = market_label
-        self.catalysts = CatalystFeedAdapter()
-        self.risk = RiskEngine()
+        catalyst_adapter, catalyst_label = select_catalyst_adapter()
+        self.catalysts = catalyst_adapter
+        self.catalyst_adapter_label = catalyst_label
         broker_adapter, broker_label = select_broker_adapter()
         self.broker = broker_adapter
         self.broker_adapter_label = broker_label
-        self._baseline_marks = self.market.snapshot(settings.symbol_universe)
+        self.watchlist_store = WatchlistStore(self._runtime_path("runtime_watchlist.db"))
+        self.watchlist_store.ensure_seeded(symbols=settings.symbol_universe, added_at=utc_now().isoformat())
+        self.adapter_status: dict[str, dict[str, str | bool]] = {
+            "market_data": {"label": self.market_adapter_label, "available": True, "reason": ""},
+            "broker": {"label": self.broker_adapter_label, "available": True, "reason": ""},
+            "catalyst": {"label": self.catalyst_adapter_label, "available": True, "reason": ""},
+        }
+        self._last_marks: dict[str, float] = {}
+        self._baseline_marks = self._current_marks()
         self.portfolio = Portfolio(starting_cash=settings.starting_cash, cash=settings.starting_cash)
         self.decision_log: list[dict[str, str | float | int]] = []
         self.performance_log: list[dict[str, str | float | int]] = []
         self.event_log: list[EngineEvent] = []
-        self.session_id = f"run-{datetime.utcnow():%Y%m%d-%H%M%S}"
-        self.event_store = EventStore()
-        self.event_store.create_session(self.session_id, datetime.utcnow().isoformat())
-        self.notification_center = NotificationCenter()
-        self.learning_store = LearningStore()
-        self.model_state_store = ModelStateStore()
-        self.chat_store = ChatStore()
+        self.session_id = f"run-{utc_now():%Y%m%d-%H%M%S}"
+        self.event_store = EventStore(self._runtime_path("runtime_events.db"))
+        self.event_store.create_session(self.session_id, utc_now().isoformat())
+        self.notification_center = NotificationCenter(self._runtime_path("runtime_notifications.db"))
+        self.learning_store = LearningStore(self._runtime_path("runtime_learning.db"))
+        self.model_state_store = ModelStateStore(self._runtime_path("runtime_model_state.db"))
+        self.chat_store = ChatStore(self._runtime_path("runtime_chat.db"))
         self.strategy_lab = StrategyLab()
-        self.manual_research_targets: list[str] = []
+        self.manual_research_targets: list[str] = [
+            item["symbol"] for item in self.watchlist_store.list_items() if item["source"] == "manual_research"
+        ]
         self._stream_symbol_idx = 0
         self.hot_opportunity_threshold = 1.25
         self._last_hot_alert_by_symbol: dict[str, datetime] = {}
         self._load_or_init_model_state()
-        self._record_performance(datetime.utcnow())
+        self._record_performance(utc_now())
         if not self.chat_store.has_sessions():
             self.create_chat_session(title="Session 1")
 
     def run_once(self, symbol: str) -> dict[str, str | float | int]:
-        now = datetime.utcnow()
-        tick = self.market.latest(symbol)
+        now = utc_now()
+        try:
+            tick = self.market.latest(symbol)
+            self._set_adapter_status("market_data", available=True, reason="")
+            self._last_marks[tick.symbol] = tick.price
+        except AdapterUnavailableError as exc:
+            self._set_adapter_status("market_data", available=False, reason=exc.reason)
+            record: dict[str, str | float | int] = {
+                "symbol": symbol,
+                "strategy_id": "system",
+                "strategy_variant": "adapter_guard",
+                "experiment_bucket": "system",
+                "action": DecisionAction.HOLD.value,
+                "confidence": 0.0,
+                "reason": "Market data unavailable; no trade attempted.",
+                "price": 0.0,
+                "ts": now.isoformat(),
+                "drawdown_pct": 0.0,
+                "realized_pnl_delta": 0.0,
+                "status": "blocked",
+                "risk_reason": f"market_data_{exc.reason}",
+            }
+            self.decision_log.append(record)
+            self.event_store.append_decision_audit(session_id=self.session_id, record=record)
+            self._record_performance(now)
+            return record
         assignment = self.strategy_lab.assign(symbol=symbol, ts=now)
         current_qty = int(self.portfolio.positions.get(symbol).qty if symbol in self.portfolio.positions else 0)
         decision = self.strategy_lab.decide(
@@ -74,7 +120,7 @@ class TradingEngine:
             "reason": decision.reason,
             "price": tick.price,
             "ts": now.isoformat(),
-            "drawdown_pct": self.portfolio.drawdown_pct(self.market.snapshot(settings.symbol_universe)),
+            "drawdown_pct": self.portfolio.drawdown_pct(self._current_marks()),
             "realized_pnl_delta": 0.0,
         }
 
@@ -100,7 +146,17 @@ class TradingEngine:
             qty=decision.qty,
             order_type=OrderType.MARKET,
         )
-        fill = self.broker.submit_order(order, tick.price, now)
+        try:
+            fill = self.broker.submit_order(order, tick.price, now)
+            self._set_adapter_status("broker", available=True, reason="")
+        except AdapterUnavailableError as exc:
+            self._set_adapter_status("broker", available=False, reason=exc.reason)
+            record["status"] = "blocked"
+            record["risk_reason"] = f"broker_{exc.reason}"
+            self.decision_log.append(record)
+            self.event_store.append_decision_audit(session_id=self.session_id, record=record)
+            self._record_performance(now)
+            return record
         realized_before = self.portfolio.realized_pnl
         self.portfolio.apply_fill(fill)
 
@@ -108,7 +164,7 @@ class TradingEngine:
         record["fill_price"] = fill.price
         record["qty"] = fill.qty
         record["realized_pnl_delta"] = round(self.portfolio.realized_pnl - realized_before, 6)
-        record["drawdown_pct"] = self.portfolio.drawdown_pct(self.market.snapshot(settings.symbol_universe))
+        record["drawdown_pct"] = self.portfolio.drawdown_pct(self._current_marks())
         record["side"] = order.side.value
         self.decision_log.append(record)
         self.event_store.append_decision_audit(session_id=self.session_id, record=record)
@@ -117,7 +173,7 @@ class TradingEngine:
         return record
 
     def metrics(self) -> dict[str, float | int]:
-        marks = self.market.snapshot(settings.symbol_universe)
+        marks = self._current_marks()
         equity = self.portfolio.total_equity(marks)
         return {
             "cash": self.portfolio.cash,
@@ -130,7 +186,7 @@ class TradingEngine:
         }
 
     def state(self, decision_limit: int = 25) -> dict[str, object]:
-        marks = self.market.snapshot(settings.symbol_universe)
+        marks = self._current_marks()
         catalyst_events = self.catalyst_events()
         open_positions: list[dict[str, float | int | str]] = []
         for symbol, pos in self.portfolio.positions.items():
@@ -151,16 +207,19 @@ class TradingEngine:
             "adapters": {
                 "market_data": self.market_adapter_label,
                 "broker": self.broker_adapter_label,
+                "catalyst": self.catalyst_adapter_label,
             },
+            "adapter_status": self.adapter_status,
             "metrics": self.metrics(),
             "controls": self.risk.controls(),
             "hot_opportunity_threshold": self.hot_opportunity_threshold,
             "hot_opportunity": self.hot_opportunity(),
             "notifications": self.notification_center.list_notifications(limit=12, include_acknowledged=False),
+            "watchlist": self.watchlist(),
             "positions": open_positions,
             "recent_decisions": self.decision_log[-decision_limit:],
             "research_targets": self.research_targets(marks),
-            "research_updated_at": datetime.utcnow().isoformat(),
+            "research_updated_at": utc_now().isoformat(),
             "manual_research_targets": self.manual_research_targets,
             "catalyst_events": [event.model_dump(mode="json") for event in catalyst_events],
             "catalyst_impacts": self.catalyst_impacts(catalyst_events),
@@ -190,6 +249,44 @@ class TradingEngine:
     def update_hot_opportunity_threshold(self, threshold: float) -> dict[str, float]:
         self.hot_opportunity_threshold = max(0.1, min(10.0, float(threshold)))
         return {"hot_opportunity_threshold": self.hot_opportunity_threshold}
+
+    def watchlist(self) -> list[dict[str, str]]:
+        return self.watchlist_store.list_items()
+
+    def active_symbols(self) -> list[str]:
+        return [str(item["symbol"]) for item in self.watchlist()]
+
+    def has_active_symbol(self, symbol: str) -> bool:
+        return symbol.upper().strip() in set(self.active_symbols())
+
+    def add_watchlist_symbol(self, symbol: str, *, source: str = "manual", note: str = "") -> dict[str, str]:
+        ticker = symbol.upper().strip()
+        if not ticker:
+            return {}
+        item = self.watchlist_store.upsert(
+            symbol=ticker,
+            source=source,
+            note=note or self._watchlist_note(source),
+            added_at=utc_now().isoformat(),
+        )
+        if source in {"manual", "manual_research"} and ticker not in self.manual_research_targets:
+            self.manual_research_targets.append(ticker)
+        if ticker not in self._baseline_marks:
+            try:
+                tick = self.market.latest(ticker)
+                self._set_adapter_status("market_data", available=True, reason="")
+                self._last_marks[tick.symbol] = tick.price
+                self._baseline_marks[ticker] = tick.price
+            except AdapterUnavailableError as exc:
+                self._set_adapter_status("market_data", available=False, reason=exc.reason)
+        return item
+
+    def remove_watchlist_symbol(self, symbol: str) -> bool:
+        ticker = symbol.upper().strip()
+        removed = self.watchlist_store.remove(ticker)
+        if removed:
+            self.manual_research_targets = [item for item in self.manual_research_targets if item != ticker]
+        return removed
 
     def notification_channels(self) -> dict[str, Any]:
         return self.notification_center.channels()
@@ -239,7 +336,7 @@ class TradingEngine:
         return self.notification_center.metrics(window_hours=window_hours)
 
     def send_test_notification(self, message: str) -> dict[str, Any]:
-        return self.notification_center.create_test_alert(message=message, ts=datetime.utcnow())
+        return self.notification_center.create_test_alert(message=message, ts=utc_now())
 
     def strategy_registry(self) -> list[dict[str, str]]:
         return self.strategy_lab.registry()
@@ -264,7 +361,7 @@ class TradingEngine:
         max_delta_per_update: float = 0.08,
         lookback_limit: int = 500,
     ) -> dict[str, Any]:
-        now = datetime.utcnow().isoformat()
+        now = utc_now().isoformat()
         current = self.model_state_store.latest()
         if not current:
             current = self._load_or_init_model_state()
@@ -341,7 +438,7 @@ class TradingEngine:
         current = self.model_state_store.latest()
         if not target or not current:
             return None
-        now = datetime.utcnow().isoformat()
+        now = utc_now().isoformat()
         version = self.model_state_store.create_version(
             created_at=now,
             reason=reason or f"rollback_to_v{target_version_id}",
@@ -375,7 +472,7 @@ class TradingEngine:
     def snapshot_event(self, decision_limit: int = 25) -> EngineEvent:
         return EngineEvent(
             event_type=EngineEventType.STATE_SNAPSHOT,
-            ts=datetime.utcnow(),
+            ts=utc_now(),
             data=self.state(decision_limit=decision_limit),
         )
 
@@ -383,10 +480,18 @@ class TradingEngine:
         return self.event_store.recent(limit=limit)
 
     def generate_live_events(self, decision_limit: int = 25) -> list[EngineEvent]:
-        symbol = settings.symbol_universe[self._stream_symbol_idx % len(settings.symbol_universe)]
+        self._refresh_auto_watchlist()
+        active_symbols = self.active_symbols()
+        if not active_symbols:
+            now = utc_now()
+            return [
+                self._append_event(EngineEventType.METRICS, self.metrics(), ts=now),
+                self._append_event(EngineEventType.STATE_SNAPSHOT, self.state(decision_limit=decision_limit), ts=now),
+            ]
+        symbol = active_symbols[self._stream_symbol_idx % len(active_symbols)]
         self._stream_symbol_idx += 1
         record = self.run_once(symbol)
-        now = datetime.utcnow()
+        now = utc_now()
         events: list[EngineEvent] = []
         events.append(self._append_event(EngineEventType.DECISION, dict(record), ts=now))
         if str(record.get("status")) == "blocked":
@@ -461,13 +566,17 @@ class TradingEngine:
 
     def research_targets(self, marks: dict[str, float], limit: int = 5) -> list[dict[str, str | float]]:
         targets: list[dict[str, str | float]] = []
-        for symbol in settings.symbol_universe:
+        watchlist_map = {str(item["symbol"]): item for item in self.watchlist()}
+        for symbol in self.active_symbols():
             mark = marks.get(symbol)
             baseline = self._baseline_marks.get(symbol, mark)
             if mark is None or baseline in (None, 0):
                 continue
             move_pct = ((mark - baseline) / baseline) * 100
             magnitude = abs(move_pct)
+            watch_source = str(watchlist_map.get(symbol, {}).get("source", "auto"))
+            watch_note = str(watchlist_map.get(symbol, {}).get("note", ""))
+            is_manual = watch_source in {"manual", "manual_research"}
             regime = "breakout_watch" if magnitude >= 0.8 else "range_scan"
             confidence = min(0.95, 0.45 + magnitude / 3)
             targets.append(
@@ -475,26 +584,10 @@ class TradingEngine:
                     "symbol": symbol,
                     "mark": mark,
                     "move_pct": move_pct,
-                    "regime_tag": regime,
-                    "confidence": confidence,
-                    "thesis": "Momentum expansion candidate" if move_pct > 0 else "Mean-reversion candidate",
-                    "source": "auto",
-                }
-            )
-
-        for symbol in self.manual_research_targets:
-            mark = marks.get(symbol, self.market.latest(symbol).price)
-            baseline = self._baseline_marks.get(symbol, mark)
-            move_pct = ((mark - baseline) / baseline) * 100 if baseline else 0.0
-            targets.append(
-                {
-                    "symbol": symbol,
-                    "mark": mark,
-                    "move_pct": move_pct,
-                    "regime_tag": "manual_watch",
-                    "confidence": 0.74,
-                    "thesis": "User-requested target for active monitoring.",
-                    "source": "manual",
+                    "regime_tag": "manual_watch" if is_manual else regime,
+                    "confidence": 0.74 if is_manual else confidence,
+                    "thesis": watch_note or ("Momentum expansion candidate" if move_pct > 0 else "Mean-reversion candidate"),
+                    "source": "manual" if is_manual else ("catalyst" if watch_source == "auto_catalyst" else "auto"),
                 }
             )
 
@@ -509,7 +602,7 @@ class TradingEngine:
         return deduped[:limit]
 
     def hot_opportunity(self) -> dict[str, str | float] | None:
-        marks = self.market.snapshot(settings.symbol_universe)
+        marks = self._current_marks()
         targets = self.research_targets(marks, limit=8)
         if not targets:
             return None
@@ -532,14 +625,22 @@ class TradingEngine:
         ticker = symbol.upper().strip()
         if not ticker:
             return False
-        if ticker not in self.manual_research_targets:
-            self.manual_research_targets.append(ticker)
-            self._baseline_marks.setdefault(ticker, self.market.latest(ticker).price)
-            return True
-        return False
+        if ticker in self.manual_research_targets:
+            return False
+        self.add_watchlist_symbol(
+            ticker,
+            source="manual_research",
+            note="User-requested target for active monitoring.",
+        )
+        return True
 
     def catalyst_events(self, limit: int = 5) -> list[CatalystEvent]:
-        events = self.catalysts.latest_events()
+        try:
+            events = self.catalysts.latest_events()
+            self._set_adapter_status("catalyst", available=True, reason="")
+        except AdapterUnavailableError as exc:
+            self._set_adapter_status("catalyst", available=False, reason=exc.reason)
+            return []
         events.sort(key=lambda event: event.ts, reverse=True)
         return events[:limit]
 
@@ -622,7 +723,7 @@ class TradingEngine:
         )
 
     def create_chat_session(self, title: str | None = None) -> dict[str, object]:
-        now = datetime.utcnow().isoformat()
+        now = utc_now().isoformat()
         return self.chat_store.create_session(
             title=title or "Session",
             created_at=now,
@@ -646,12 +747,12 @@ class TradingEngine:
             else:
                 session = self.create_chat_session()
 
-        now = datetime.utcnow().isoformat()
+        now = utc_now().isoformat()
         session_id_value = str(session.get("session_id", ""))
         self.chat_store.append_message(session_id=session_id_value, role="user", content=message, ts=now)
 
         reply, actions = self._chat_reply(message)
-        assistant_ts = datetime.utcnow().isoformat()
+        assistant_ts = utc_now().isoformat()
         self.chat_store.append_message(session_id=session_id_value, role="assistant", content=reply, ts=assistant_ts)
         session = self.chat_store.get_session(session_id_value) or {}
         messages = session.get("messages", [])
@@ -681,7 +782,7 @@ class TradingEngine:
         )
 
     def _append_event(self, event_type: EngineEventType, data: dict[str, Any], ts: datetime | None = None) -> EngineEvent:
-        event = EngineEvent(event_type=event_type, ts=ts or datetime.utcnow(), data=data)
+        event = EngineEvent(event_type=event_type, ts=ts or utc_now(), data=data)
         self.event_log.append(event)
         if len(self.event_log) > 500:
             self.event_log = self.event_log[-500:]
@@ -689,7 +790,7 @@ class TradingEngine:
         return event
 
     def _load_or_init_model_state(self) -> dict[str, Any]:
-        now = datetime.utcnow().isoformat()
+        now = utc_now().isoformat()
         baseline_scores = {sid: 0.5 for sid in self.strategy_lab.strategy_ids()}
         version = self.model_state_store.ensure_baseline(created_at=now, scores=baseline_scores)
         self.strategy_lab.set_model_state(
@@ -709,7 +810,7 @@ class TradingEngine:
         realized_pnl = float(record.get("realized_pnl_delta", 0.0) or 0.0)
         notional = max(0.01, qty * fill_price)
         realized_return_pct = (realized_pnl / notional) * 100.0
-        ts = str(record.get("ts", datetime.utcnow().isoformat()))
+        ts = str(record.get("ts", utc_now().isoformat()))
         learning_event = {
             "ts": ts,
             "trade_id": f"{self.session_id}:{record.get('symbol', '')}:{ts}",
@@ -732,6 +833,58 @@ class TradingEngine:
             },
         }
         self.learning_store.append(learning_event)
+
+    def _runtime_path(self, filename: str) -> str:
+        if self.runtime_dir is None:
+            return f"app/data/{filename}"
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        return str(self.runtime_dir / filename)
+
+    def _current_marks(self) -> dict[str, float]:
+        active_symbols = self.active_symbols()
+        try:
+            marks = self.market.snapshot(active_symbols)
+            for symbol, price in marks.items():
+                self._last_marks[str(symbol)] = float(price)
+            self._set_adapter_status("market_data", available=True, reason="")
+            return marks
+        except AdapterUnavailableError as exc:
+            self._set_adapter_status("market_data", available=False, reason=exc.reason)
+            return {symbol: self._last_marks[symbol] for symbol in active_symbols if symbol in self._last_marks}
+
+    def _watchlist_note(self, source: str) -> str:
+        notes = {
+            "default": "Default monitored symbol.",
+            "manual": "User-added watchlist symbol.",
+            "manual_research": "User-requested target for active monitoring.",
+            "auto_research": "Auto-added from live research ranking.",
+            "auto_catalyst": "Auto-added from catalyst impact monitoring.",
+        }
+        return notes.get(source, "Actively monitored symbol.")
+
+    def _refresh_auto_watchlist(self) -> None:
+        catalyst_events = self.catalyst_events(limit=3)
+        active = set(self.active_symbols())
+        for event in catalyst_events:
+            for impact in event.impacts:
+                symbol = impact.symbol.upper().strip()
+                if not symbol or symbol in active:
+                    continue
+                if float(impact.opportunity_score) < 0.7 or int(event.urgency) < 3:
+                    continue
+                self.add_watchlist_symbol(
+                    symbol,
+                    source="auto_catalyst",
+                    note=f"{event.headline} ({impact.rationale})",
+                )
+                active.add(symbol)
+
+    def _set_adapter_status(self, adapter: str, *, available: bool, reason: str) -> None:
+        self.adapter_status[adapter] = {
+            "label": str(self.adapter_status.get(adapter, {}).get("label", getattr(self, f"{adapter}_adapter_label", ""))),
+            "available": available,
+            "reason": reason,
+        }
 
     def performance(self, start_date: date, end_date: date) -> dict[str, object]:
         points: list[dict[str, str | float | int]] = []

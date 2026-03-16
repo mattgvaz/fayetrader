@@ -332,9 +332,16 @@ body {
   background: #f8fafc;
 }
 
+.controls input:disabled {
+  background: #eef2f7;
+  color: #475467;
+  cursor: not-allowed;
+}
+
 .controls-actions {
   display: flex;
   gap: 0.5rem;
+  flex-wrap: wrap;
 }
 
 .controls button {
@@ -402,6 +409,41 @@ body {
 
 .controls .ghost {
   background: #fff;
+}
+
+.controls.is-locked {
+  opacity: 0.92;
+}
+
+.watchlist-form {
+  display: flex;
+  gap: 0.55rem;
+  align-items: end;
+  flex-wrap: wrap;
+  margin-bottom: 0.7rem;
+}
+
+.watchlist-form label {
+  display: grid;
+  gap: 0.25rem;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.watchlist-form input {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.4rem 0.55rem;
+  background: #f8fafc;
+}
+
+.watchlist-form button {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #eff6ff;
+  color: var(--text);
+  padding: 0.42rem 0.7rem;
+  cursor: pointer;
 }
 
 .perf-controls {
@@ -796,6 +838,13 @@ td {
   margin-top: 0.1rem;
   font-size: 0.82rem;
   color: var(--text);
+}
+
+.tape-meta {
+  display: block;
+  margin-top: 0.18rem;
+  font-size: 0.72rem;
+  color: var(--muted);
 }
 
 .tape-catalyst {
